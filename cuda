@@ -1,0 +1,21 @@
+#!/bin/zsh
+if [ $# -lt 1 ]; then
+    echo "Usage: cuda <file.cu> [args...]"
+    exit 1
+fi
+file="$1"
+shift
+
+# Hash the source to skip recompilation if unchanged
+hash=$(md5 -q "$file")
+
+ssh -T rtx5090 << EOF
+mkdir -p /root/cuda
+if [ ! -f /root/cuda/hash ] || [ "\$(cat /root/cuda/hash)" != "$hash" ]; then
+    cat > /root/cuda/main.cu << '__CUDA_EOF__'
+$(cat "$file")
+__CUDA_EOF__
+    /usr/local/cuda/bin/nvcc -w -O3 -arch=sm_75 /root/cuda/main.cu -o /root/cuda/main && echo "$hash" > /root/cuda/hash
+fi
+/root/cuda/main $*
+EOF

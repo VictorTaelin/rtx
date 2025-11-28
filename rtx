@@ -1,0 +1,115 @@
+#!/bin/zsh
+set -e
+
+API_KEY=$(cat ~/.config/runpod.token)
+API="https://rest.runpod.io/v1"
+
+api() {
+    curl -s -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" "$@"
+}
+
+get_pod() {
+    api "$API/pods" | python3 -c "import sys,json; pods=json.load(sys.stdin); print(json.dumps(pods[0]) if pods else '')"
+}
+
+update_ssh_config() {
+    local ip=$1 port=$2
+    sed -i '' -E "/Host rtx5090/,/^Host / { s/(HostName ).*/\1$ip/; s/(Port ).*/\1$port/; }" ~/.ssh/config
+    rm -f ~/.ssh/sockets/*@157.*-* 2>/dev/null || true
+}
+
+case "$1" in
+    start)
+        echo "Checking pod status..."
+        pod=$(get_pod)
+        if [ -z "$pod" ]; then
+            echo "No pod found"
+            exit 1
+        fi
+
+        id=$(echo "$pod" | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+        name=$(echo "$pod" | python3 -c "import sys,json; print(json.load(sys.stdin)['name'])")
+        pod_status=$(echo "$pod" | python3 -c "import sys,json; print(json.load(sys.stdin)['desiredStatus'])")
+
+        if [ "$pod_status" != "RUNNING" ]; then
+            echo "Starting pod $name..."
+            api -X POST "$API/pods/$id/start" > /dev/null
+            echo "Waiting for pod to start..."
+            for i in {1..60}; do
+                sleep 2
+                pod=$(get_pod)
+                ip=$(echo "$pod" | python3 -c "import sys,json; print(json.load(sys.stdin).get('publicIp',''))" 2>/dev/null)
+                if [ -n "$ip" ] && [ "$ip" != "" ]; then
+                    break
+                fi
+                printf "."
+            done
+            echo ""
+        fi
+
+        # Get SSH port from portMappings
+        pod=$(get_pod)
+        ssh_info=$(echo "$pod" | python3 -c "
+import sys,json
+pod=json.load(sys.stdin)
+ip=pod.get('publicIp','')
+port=pod.get('portMappings',{}).get('22','')
+if ip and port:
+    print(ip, port)
+")
+        ip=$(echo "$ssh_info" | cut -d' ' -f1)
+        port=$(echo "$ssh_info" | cut -d' ' -f2)
+
+        if [ -z "$ip" ] || [ -z "$port" ]; then
+            echo "Could not get SSH connection info (pod may still be starting)"
+            exit 1
+        fi
+
+        update_ssh_config "$ip" "$port"
+        echo "Pod $name ready: $ip:$port"
+        echo "Use 'ssh rtx5090' or 'cuda <file>'"
+        ;;
+
+    stop)
+        echo "Checking pod status..."
+        pod=$(get_pod)
+        if [ -z "$pod" ]; then
+            echo "No pod found"
+            exit 1
+        fi
+
+        id=$(echo "$pod" | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+        name=$(echo "$pod" | python3 -c "import sys,json; print(json.load(sys.stdin)['name'])")
+
+        echo -n "Stop pod $name? [y/N] "
+        read confirm
+        if [[ "$confirm" =~ ^[Yy]$ ]]; then
+            api -X POST "$API/pods/$id/stop" > /dev/null
+            echo "Pod stopped"
+        else
+            echo "Cancelled"
+        fi
+        ;;
+
+    status)
+        pod=$(get_pod)
+        if [ -z "$pod" ]; then
+            echo "No pod found"
+            exit 1
+        fi
+        echo "$pod" | python3 -c "
+import sys,json
+pod=json.load(sys.stdin)
+print(f\"Name: {pod['name']}\")
+print(f\"Status: {pod['desiredStatus']}\")
+ip=pod.get('publicIp','')
+port=pod.get('portMappings',{}).get('22','')
+if ip and port:
+    print(f'SSH: {ip}:{port}')
+"
+        ;;
+
+    *)
+        echo "Usage: rtx <start|stop|status>"
+        ;;
+esac
